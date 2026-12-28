@@ -1,0 +1,228 @@
+package com.fablewave.music
+
+import android.Manifest
+import android.content.ComponentName
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.os.Build
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.media3.common.MediaItem
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+    private var future: ListenableFuture<MediaController>? = null
+    private var player by mutableStateOf<MediaController?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(darkColorScheme(primary = Color(0xFF2DD4BF), secondary = Color(0xFF8B5CF6))) {
+                Surface(color = Color(0xFF0E0B1A), contentColor = Color.White) { App(player) }
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val token = SessionToken(this, ComponentName(this, PlayerService::class.java))
+        val f = MediaController.Builder(this, token).buildAsync()
+        future = f
+        f.addListener({ if (!f.isCancelled) player = f.get() }, ContextCompat.getMainExecutor(this))
+    }
+
+    override fun onStop() {
+        future?.let { MediaController.releaseFuture(it) }
+        player = null
+        super.onStop()
+    }
+}
+
+@Composable
+fun App(player: MediaController?) {
+    val context = LocalContext.current
+    val store = remember { Store(context) }
+    var songs by remember { mutableStateOf(listOf<Song>()) }
+    var rev by remember { mutableIntStateOf(0) } // обновляет экран после изменений
+    var tab by remember { mutableStateOf("all") }
+    var search by remember { mutableStateOf("") }
+    var newName by remember { mutableStateOf("") }
+
+    val audioPermission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO
+        else Manifest.permission.READ_EXTERNAL_STORAGE
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (it[audioPermission] == true) songs = loadSongs(context)
+    }
+    fun request() = ask.launch(
+        if (Build.VERSION.SDK_INT >= 33) arrayOf(audioPermission, Manifest.permission.POST_NOTIFICATIONS)
+        else arrayOf(audioPermission)
+    )
+    LaunchedEffect(Unit) { request() }
+
+    fun play(list: List<Song>, index: Int) {
+        player?.run {
+            setMediaItems(list.map { MediaItem.Builder().setMediaId(it.id).build() }, index, 0L)
+            prepare()
+            play()
+        }
+    }
+
+    val likes = remember(rev) { store.set("likes") }
+    val playlists = remember(rev) { store.playlists() }
+    val shown = remember(rev, songs, tab, search) {
+        val base = when {
+            tab == "likes" -> songs.filter { it.id in likes }
+            tab.startsWith("pl_") -> store.set(tab).let { ids -> songs.filter { it.id in ids } }
+            else -> songs
+        }
+        base.filter { "${it.title} ${it.artist}".contains(search, ignoreCase = true) }
+    }
+
+    Column(
+        Modifier.fillMaxSize()
+            .background(Brush.verticalGradient(listOf(Color(0xFF3B1578), Color(0xFF0E0B1A), Color(0xFF0B3B3C))))
+            .safeDrawingPadding().padding(horizontal = 12.dp)
+    ) {
+        Text("Моя Волна 🌊", fontSize = 24.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("energy" to "Бодрое", "calm" to "Спокойное", "all" to "Всё подряд").forEach { (mood, label) ->
+                Button(onClick = {
+                    val list = wave(songs, store, mood)
+                    if (list.isEmpty()) Toast.makeText(context, "Нет песен. Отметь настроение через ⋮", Toast.LENGTH_LONG).show()
+                    else play(list, 0)
+                }, contentPadding = PaddingValues(horizontal = 12.dp)) { Text(label) }
+            }
+        }
+        Row {
+            listOf("all" to "Все", "likes" to "Лайки", "lists" to "Плейлисты").forEach { (key, label) ->
+                TextButton(onClick = { tab = key }) { Text(label, color = if (tab == key) Color(0xFF2DD4BF) else Color.White) }
+            }
+        }
+
+        if (tab == "lists") {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextField(newName, { newName = it }, Modifier.weight(1f), placeholder = { Text("Новый плейлист") }, singleLine = true)
+                TextButton(onClick = {
+                    if (newName.isNotBlank()) { store.create(newName.trim()); newName = ""; rev++ }
+                }) { Text("Создать") }
+            }
+            LazyColumn(Modifier.weight(1f)) {
+                items(playlists) { key ->
+                    Row(Modifier.fillMaxWidth().clickable { tab = key }, verticalAlignment = Alignment.CenterVertically) {
+                        Text("🎵 " + key.removePrefix("pl_"), Modifier.weight(1f).padding(12.dp))
+                        TextButton(onClick = { store.delete(key); rev++ }) { Text("✕") }
+                    }
+                }
+            }
+        } else {
+            TextField(search, { search = it }, Modifier.fillMaxWidth(), placeholder = { Text("Поиск") }, singleLine = true)
+            if (songs.isEmpty()) TextButton(onClick = { request() }) { Text("Песен нет. Разрешить доступ / обновить") }
+            LazyColumn(Modifier.weight(1f)) {
+                items(shown, key = { it.id }) { song ->
+                    var menu by remember { mutableStateOf(false) }
+                    Row(Modifier.fillMaxWidth().clickable { play(shown, shown.indexOf(song)) }, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                            Text(song.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(song.artist, maxLines = 1, fontSize = 12.sp, color = Color.Gray)
+                        }
+                        TextButton(onClick = { store.toggle("likes", song.id); rev++ }) { Text(if (song.id in likes) "♥" else "♡", fontSize = 20.sp) }
+                        Box {
+                            TextButton(onClick = { menu = true }) { Text("⋮", fontSize = 20.sp) }
+                            DropdownMenu(menu, { menu = false }) {
+                                fun done() { menu = false; rev++ }
+                                DropdownMenuItem({ Text("Настроение: бодрое") }, { store.setMood(song.id, "energy"); done() })
+                                DropdownMenuItem({ Text("Настроение: спокойное") }, { store.setMood(song.id, "calm"); done() })
+                                playlists.forEach { key ->
+                                    val inside = song.id in store.set(key)
+                                    DropdownMenuItem(
+                                        { Text((if (inside) "Убрать из " else "Добавить в ") + key.removePrefix("pl_")) },
+                                        { store.toggle(key, song.id); done() })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (player != null) PlayerPanel(player, songs, likes) { store.toggle("likes", it); rev++ }
+    }
+}
+
+@Composable
+fun PlayerPanel(player: MediaController, songs: List<Song>, likes: Set<String>, like: (String) -> Unit) {
+    val context = LocalContext.current
+    var id by remember { mutableStateOf<String?>(null) }
+    var position by remember { mutableFloatStateOf(0f) }
+    var duration by remember { mutableFloatStateOf(1f) }
+    var playing by remember { mutableStateOf(false) }
+    var drag by remember { mutableStateOf<Float?>(null) }
+    var cover by remember { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(player) {
+        while (true) {
+            id = player.currentMediaItem?.mediaId
+            position = player.currentPosition.toFloat()
+            duration = player.duration.coerceAtLeast(1L).toFloat()
+            playing = player.isPlaying
+            delay(500)
+        }
+    }
+    LaunchedEffect(id) {
+        cover = withContext(Dispatchers.IO) {
+            val r = MediaMetadataRetriever()
+            try {
+                r.setDataSource(context, songUri(id!!))
+                r.embeddedPicture?.let { BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap() }
+            } catch (e: Exception) { null } finally { r.release() }
+        }
+    }
+
+    val current = id ?: return
+    val song = songs.find { it.id == current }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(64.dp).background(Brush.linearGradient(listOf(Color(0xFF8B5CF6), Color(0xFF2DD4BF)))), contentAlignment = Alignment.Center) {
+            cover?.let { Image(it, null, Modifier.fillMaxSize()) } ?: Text("♪", fontSize = 28.sp)
+        }
+        Column(Modifier.weight(1f).padding(start = 10.dp)) {
+            Text(song?.title ?: "", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(song?.artist ?: "", maxLines = 1, fontSize = 12.sp, color = Color.Gray)
+        }
+        TextButton(onClick = { like(current) }) { Text(if (current in likes) "♥" else "♡", fontSize = 24.sp) }
+    }
+    Slider(
+        value = drag ?: position.coerceIn(0f, duration),
+        onValueChange = { drag = it },
+        onValueChangeFinished = { drag?.let { player.seekTo(it.toLong()) }; drag = null },
+        valueRange = 0f..duration
+    )
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+        Button(onClick = { player.seekToPrevious() }) { Text("⏮") }
+        Button(onClick = { if (playing) player.pause() else player.play() }) { Text(if (playing) "⏸" else "▶") }
+        Button(onClick = { player.seekToNext() }) { Text("⏭") }
+    }
+}
